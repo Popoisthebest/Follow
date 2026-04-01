@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Auto Follow Cam (Web AI)</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+    <style>
+      body {
+        font-family: sans-serif;
+        text-align: center;
+        background-color: #222;
+        color: white;
+        margin: 0;
+        padding: 20px;
+      }
+      /* 원본 웹캠 영상은 화면에 보이지 않게 숨깁니다 */
+      #webcam {
+        display: none;
+      }
+
+      /* AI가 자르고 확대한 최종 화면을 보여줄 캔버스 */
+      #output {
+        width: 100%;
+        max-width: 800px;
+        background-color: #000;
+        border: 3px solid #555;
+        border-radius: 10px;
+        box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5);
+      }
+      .controls {
+        margin-top: 20px;
+      }
+      button {
+        padding: 12px 24px;
+        font-size: 16px;
+        font-weight: bold;
+        margin: 0 10px;
+        cursor: pointer;
+        border: none;
+        border-radius: 8px;
+        background-color: #007bff;
+        color: white;
+        transition: background 0.2s;
+      }
+      button:hover {
+        background-color: #0056b3;
+      }
+      #status {
+        font-size: 1.2rem;
+        color: #ffeb3b;
+        margin-bottom: 15px;
+        font-weight: bold;
+      }
+      #zoomLevelText {
+        font-size: 1.5rem;
+        margin: 0 20px;
+        display: inline-block;
+        min-width: 150px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>🤖 Smart Follow Cam (Web Version)</h1>
+    <div id="status">⏳ AI 모델 로딩 중... 잠시만 기다려주세요!</div>
+
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="output" width="640" height="480"></canvas>
+
+    <div class="controls">
+      <button onclick="changeZoom(0.2)">🔍 줌 인 (+)</button>
+      <span id="zoomLevelText">D-ZOOM: 1.0X</span>
+      <button onclick="changeZoom(-0.2)">🔎 줌 아웃 (-)</button>
+    </div>
+
+    <script>
+      const video = document.getElementById("webcam");
+      const canvas = document.getElementById("output");
+      const ctx = canvas.getContext("2d");
+      const statusText = document.getElementById("status");
+      const zoomText = document.getElementById("zoomLevelText");
+
+      let model = null;
+      let zoomLevel = 1.0;
+      const ZOOM_MARGIN = 1.2; // 사람 주변 여백
+
+      // 💡 1. 디지털 줌 컨트롤 함수 (딜레이 0초)
+      window.changeZoom = function (amount) {
+        zoomLevel += amount;
+        if (zoomLevel < 1.0) zoomLevel = 1.0;
+        if (zoomLevel > 5.0) zoomLevel = 5.0;
+        zoomText.innerText = `D-ZOOM: ${zoomLevel.toFixed(1)}X`;
+      };
+
+      // 키보드 이벤트 연결
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "+" || e.key === "=") changeZoom(0.2);
+        if (e.key === "-" || e.key === "_") changeZoom(-0.2);
+      });
+
+      // 💡 2. 웹캠 켜기 및 AI 모델 로드
+      async function setup() {
+        try {
+          // 웹캠 권한 요청 및 비디오 연결
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 640, height: 480, facingMode: "user" },
+          });
+          video.srcObject = stream;
+
+          // 비디오가 재생될 때까지 대기
+          await new Promise((resolve) => {
+            video.onloadedmetadata = () => {
+              resolve();
+            };
+          });
+          video.play();
+
+          // TensorFlow.js COCO-SSD 모델 로드 (YOLO 역할)
+          statusText.innerText = "🧠 AI 모델 로딩 중... (최초 1회)";
+          model = await cocoSsd.load();
+          statusText.innerText = "🟢 AI 구동 중! 카메라 앞을 움직여보세요.";
+
+          // 추적 루프 시작
+          detectFrame();
+        } catch (err) {
+          statusText.innerText = "🔴 오류: 카메라 권한을 허용해주세요!";
+          console.error(err);
+        }
+      }
+
+      // 💡 3. 매 프레임마다 AI 추적 및 화면 자르기 (핵심 로직)
+      async function detectFrame() {
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+          const videoW = video.videoWidth;
+          const videoH = video.videoHeight;
+          const aspectRatio = videoW / videoH;
+
+          // AI 모델로 객체 감지
+          const predictions = await model.detect(video);
+
+          // '사람(person)'만 필터링 (가장 확률이 높은 사람 1명 선택)
+          const persons = predictions.filter((p) => p.class === "person");
+          let targetPerson = persons.length > 0 ? persons[0] : null;
+
+          let target_cx = videoW / 2;
+          let target_cy = videoH / 2;
+          let base_crop_w = videoW;
+          let base_crop_h = videoH;
+
+          // 사람이 감지되었을 경우 목표 좌표 계산
+          if (targetPerson) {
+            // bounding box = [x, y, width, height]
+            const [px, py, pw, ph] = targetPerson.bbox;
+
+            target_cx = px + pw / 2;
+            target_cy = py + ph / 2;
+
+            if (pw / ph > aspectRatio) {
+              base_crop_w = pw * ZOOM_MARGIN;
+              base_crop_h = base_crop_w / aspectRatio;
+            } else {
+              base_crop_h = ph * ZOOM_MARGIN;
+              base_crop_w = base_crop_h * aspectRatio;
+            }
+          }
+
+          // 디지털 줌 배율 적용 (즉시 확대)
+          let cropW = base_crop_w / zoomLevel;
+          let cropH = base_crop_h / zoomLevel;
+
+          // 너무 작아지지 않게 방지
+          if (cropW < 100) {
+            cropW = 100;
+            cropH = 100 / aspectRatio;
+          }
+
+          // 자를 영역(크롭 박스)의 좌상단 좌표 계산
+          let startX = target_cx - cropW / 2;
+          let startY = target_cy - cropH / 2;
+
+          // 화면 밖으로 나가지 않도록 보정 (경계선 처리)
+          if (startX < 0) startX = 0;
+          if (startY < 0) startY = 0;
+          if (startX + cropW > videoW) startX = videoW - cropW;
+          if (startY + cropH > videoH) startY = videoH - cropH;
+
+          // 캔버스 초기화
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          // 💡 [핵심] 원본 비디오에서 계산된 영역만 잘라서 캔버스 전체 크기로 꽉 채워 그리기 (디지털 줌 효과)
+          ctx.drawImage(
+            video,
+            startX,
+            startY,
+            cropW,
+            cropH, // 자를 원본 영역
+            0,
+            0,
+            canvas.width,
+            canvas.height, // 그려질 캔버스 영역
+          );
+
+          // 화면에 타겟 박스 그리기 (비율에 맞게 보정)
+          if (targetPerson) {
+            const [px, py, pw, ph] = targetPerson.bbox;
+
+            // 크롭된 화면 기준으로 좌표 변환
+            const drawX = (px - startX) * (canvas.width / cropW);
+            const drawY = (py - startY) * (canvas.height / cropH);
+            const drawW = pw * (canvas.width / cropW);
+            const drawH = ph * (canvas.height / cropH);
+
+            ctx.strokeStyle = "#00ff00";
+            ctx.lineWidth = 4;
+            ctx.strokeRect(drawX, drawY, drawW, drawH);
+
+            ctx.fillStyle = "#00ff00";
+            ctx.font = "18px sans-serif";
+            ctx.fillText(
+              `TARGET ${(targetPerson.score * 100).toFixed(0)}%`,
+              drawX,
+              drawY - 10,
+            );
+          } else {
+            // 사람이 없을 때 대기 모드 표시
+            ctx.fillStyle = "rgba(0, 255, 0, 0.7)";
+            ctx.font = "30px sans-serif";
+            ctx.fillText("WAITING FOR TARGET...", 20, 40);
+          }
+        }
+
+        // 브라우저 렌더링 속도에 맞춰 무한 반복
+        requestAnimationFrame(detectFrame);
+      }
+
+      // 스크립트가 로드되면 설정 시작
+      setup();
+    </script>
+  </body>
+</html>
